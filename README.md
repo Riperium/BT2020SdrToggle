@@ -4,7 +4,7 @@ Utilidad independiente de ColorControl para alternar la colorimetría de una sal
 
 ## Uso
 
-1. Descarga `BT2020SdrToggle-win-x64.zip` desde **Releases** y descomprímelo.
+1. [Descarga BT2020SdrToggle-win-x64.zip](https://github.com/Riperium/BT2020SdrToggle/raw/refs/heads/main/downloads/BT2020SdrToggle-win-x64.zip) y descomprímelo.
 2. Ejecuta `BT2020SdrToggle.exe`.
 3. Selecciona la pantalla NVIDIA y pulsa **Enviar BT.2020 RGB**.
 4. Pulsa **Restaurar normal** para recuperar la colorimetría que tenía esa pantalla al iniciar la app. Al cerrar la app también se restaura si quedó modificada.
