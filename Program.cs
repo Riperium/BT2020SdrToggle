@@ -1,6 +1,7 @@
 using NvAPIWrapper;
 using NvAPIWrapper.Display;
 using NvAPIWrapper.Native.Display;
+using NvAPIWrapper.Native.Display.Structures;
 using System.Runtime.InteropServices;
 
 namespace BT2020SdrToggle;
@@ -15,10 +16,18 @@ internal static class Program
 
         try
         {
-            var displays = Display.GetDisplays();
+            var displays = Display.GetDisplays()
+                .Where(display => display.DisplayDevice.ConnectionType ==
+                    NvAPIWrapper.Native.GPU.MonitorConnectionType.HDMI)
+                .ToArray();
+
             if (displays.Length == 0)
             {
-                MessageBox.Show("No se encontraron pantallas NVIDIA.");
+                MessageBox.Show(
+                    "No se detectaron pantallas HDMI NVIDIA. NvAPI_Disp_InfoFrameControl envía el AVI InfoFrame de HDMI.",
+                    "BT.2020 SDR",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
                 return;
             }
 
@@ -44,6 +53,9 @@ internal sealed class ToggleForm : Form
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
     private const uint ModNoRepeat = 0x4000;
+    // The pinned NuGet enum omits the named BT2020 member; NVAPI's AVI code for it is 6.
+    private const InfoFrameVideoExtendedColorimetry Bt2020ExtendedColorimetry =
+        (InfoFrameVideoExtendedColorimetry)6;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
@@ -54,14 +66,14 @@ internal sealed class ToggleForm : Form
     private readonly ComboBox _displays = new();
     private readonly Label _status = new();
     private readonly NotifyIcon _trayIcon;
-    private readonly Dictionary<Display, ColorDataColorimetry> _initialColorimetry = new();
+    private readonly Dictionary<Display, FrameSnapshot> _initialFrames = new();
     private readonly HashSet<Display> _bt2020Active = new();
     private bool _exitRequested;
     private bool _hotkeyRegistered;
 
     public ToggleForm(Display[] displays)
     {
-        Text = "BT.2020 SDR";
+        Text = "BT.2020 SDR - HDMI InfoFrame";
         ClientSize = new Size(680, 340);
         MinimumSize = new Size(620, 320);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -76,35 +88,35 @@ internal sealed class ToggleForm : Form
         _displays.Dock = DockStyle.Fill;
 
         foreach (var display in displays)
-            _initialColorimetry[display] = display.DisplayDevice.CurrentColorData.Colorimetry;
+        {
+            var device = display.DisplayDevice;
+            var originalOverride = device.HDMIVideoFrameOverrideInformation;
+            var originalCurrent = device.HDMIVideoFrameCurrentInformation;
+            if (!originalOverride.HasValue && !originalCurrent.HasValue)
+                throw new InvalidOperationException($"No se pudo leer el AVI InfoFrame de {display.Name}.");
+
+            _initialFrames[display] = new FrameSnapshot(originalOverride, originalCurrent);
+        }
 
         var bt2020Button = new Button
         {
-            Text = "Enviar BT.2020 RGB",
+            Text = "Enviar flag BT.2020",
             Dock = DockStyle.Fill,
             AutoSize = false,
             Font = new Font(Font.FontFamily, 10, FontStyle.Regular),
             Margin = new Padding(6)
         };
-        bt2020Button.Click += (_, _) => RunForSelectedDisplay(display =>
-        {
-            SetColorimetry(display, ColorDataColorimetry.BT2020RGB);
-            _status.Text = $"BT.2020 RGB aplicado a {display.Name}.";
-        });
+        bt2020Button.Click += (_, _) => RunForSelectedDisplay(EnableBt2020);
 
         var normalButton = new Button
         {
-            Text = "Restaurar normal",
+            Text = "Restaurar InfoFrame inicial",
             Dock = DockStyle.Fill,
             AutoSize = false,
             Font = new Font(Font.FontFamily, 10, FontStyle.Regular),
             Margin = new Padding(6)
         };
-        normalButton.Click += (_, _) => RunForSelectedDisplay(display =>
-        {
-            RestoreColorimetry(display);
-            _status.Text = $"Colorimetría inicial restaurada en {display.Name}.";
-        });
+        normalButton.Click += (_, _) => RunForSelectedDisplay(RestoreInitialFrame);
 
         var layout = new TableLayoutPanel
         {
@@ -122,7 +134,7 @@ internal sealed class ToggleForm : Form
 
         var heading = new Label
         {
-            Text = "Selecciona la pantalla NVIDIA:",
+            Text = "Selecciona la pantalla HDMI NVIDIA:",
             AutoSize = false,
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -135,7 +147,7 @@ internal sealed class ToggleForm : Form
         layout.Controls.Add(bt2020Button, 0, 2);
         layout.Controls.Add(normalButton, 1, 2);
 
-        _status.Text = "No cambia HDR. Al cerrar, restaura la colorimetría inicial.";
+        _status.Text = "Ctrl+Shift+Alt+B alterna BT.2020 y el AVI InfoFrame inicial. No modifica ColorData ni HDR.";
         _status.AutoSize = false;
         _status.Dock = DockStyle.Fill;
         _status.TextAlign = ContentAlignment.TopLeft;
@@ -154,7 +166,7 @@ internal sealed class ToggleForm : Form
         _trayIcon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
-            Text = "BT.2020 SDR - Ctrl+Shift+Alt+B",
+            Text = "BT.2020 HDMI InfoFrame - Ctrl+Shift+Alt+B",
             ContextMenuStrip = trayMenu,
             Visible = true
         };
@@ -239,8 +251,8 @@ internal sealed class ToggleForm : Form
         }
         catch (Exception ex)
         {
-            _status.Text = $"No se pudo aplicar el cambio: {ex.Message}";
-            _trayIcon.BalloonTipTitle = "Error al cambiar colorimetría";
+            _status.Text = $"No se pudo cambiar el AVI InfoFrame: {ex.Message}";
+            _trayIcon.BalloonTipTitle = "Error de NvAPI_Disp_InfoFrameControl";
             _trayIcon.BalloonTipText = ex.Message;
             _trayIcon.BalloonTipIcon = ToolTipIcon.Error;
             _trayIcon.ShowBalloonTip(5000);
@@ -251,42 +263,72 @@ internal sealed class ToggleForm : Form
     {
         if (_bt2020Active.Contains(display))
         {
-            RestoreColorimetry(display);
-            _status.Text = $"Colorimetría inicial restaurada en {display.Name}.";
+            RestoreInitialFrame(display);
+            _status.Text = $"AVI InfoFrame inicial restaurado en {display.Name}.";
         }
         else
         {
-            SetColorimetry(display, ColorDataColorimetry.BT2020RGB);
-            _status.Text = $"BT.2020 RGB aplicado a {display.Name}.";
+            EnableBt2020(display);
         }
 
-        _trayIcon.BalloonTipTitle = "BT.2020 SDR";
+        _trayIcon.BalloonTipTitle = "BT.2020 HDMI InfoFrame";
         _trayIcon.BalloonTipText = _status.Text;
         _trayIcon.BalloonTipIcon = ToolTipIcon.Info;
         _trayIcon.ShowBalloonTip(2000);
     }
 
-    private void RestoreColorimetry(Display display)
+    private void EnableBt2020(Display display)
     {
-        SetColorimetry(display, _initialColorimetry[display]);
+        var device = display.DisplayDevice;
+        var frame = device.HDMIVideoFrameOverrideInformation ?? device.HDMIVideoFrameCurrentInformation;
+        if (!frame.HasValue)
+            throw new InvalidOperationException($"No se pudo leer el AVI InfoFrame de {display.Name}.");
+
+        device.SetHDMIVideoFrameInformation(WithBt2020(frame.Value), true);
+        _bt2020Active.Add(display);
+        _status.Text = $"Flag BT.2020 enviado mediante NvAPI_Disp_InfoFrameControl a {display.Name}.";
+    }
+
+    private void RestoreInitialFrame(Display display)
+    {
+        var device = display.DisplayDevice;
+        var initial = _initialFrames[display];
+        if (initial.Override.HasValue)
+        {
+            device.SetHDMIVideoFrameInformation(initial.Override.Value, true);
+        }
+        else
+        {
+            device.ResetHDMIVideoFrameInformation();
+            if (initial.Current.HasValue)
+                device.SetHDMIVideoFrameInformation(initial.Current.Value);
+        }
+
         _bt2020Active.Remove(display);
     }
 
-    private void SetColorimetry(Display display, ColorDataColorimetry colorimetry)
+    private static InfoFrameVideo WithBt2020(InfoFrameVideo frame)
     {
-        var current = display.DisplayDevice.CurrentColorData;
-        display.DisplayDevice.SetColorData(new ColorData(
-            current.ColorFormat,
-            colorimetry,
-            current.DynamicRange,
-            current.ColorDepth,
-            current.SelectionPolicy,
-            current.DesktopColorDepth));
-
-        if (colorimetry == ColorDataColorimetry.BT2020RGB)
-            _bt2020Active.Add(display);
-        else
-            _bt2020Active.Remove(display);
+        return new InfoFrameVideo(
+            frame.VideoIdentificationCode ?? 0xFF,
+            frame.PixelRepetition,
+            frame.ColorFormat,
+            InfoFrameVideoColorimetry.UseExtendedColorimetry,
+            Bt2020ExtendedColorimetry,
+            frame.RGBQuantization,
+            frame.YCCQuantization,
+            frame.ContentMode,
+            frame.ContentType,
+            frame.ScanInfo,
+            frame.IsActiveFormatInfoPresent,
+            frame.ActiveFormatAspectRatio,
+            frame.PictureAspectRatio,
+            frame.NonUniformPictureScaling,
+            frame.BarInfo,
+            frame.TopBar,
+            frame.BottomBar,
+            frame.LeftBar,
+            frame.RightBar);
     }
 
     private void RestoreAll()
@@ -295,7 +337,7 @@ internal sealed class ToggleForm : Form
         {
             try
             {
-                RestoreColorimetry(display);
+                RestoreInitialFrame(display);
             }
             catch (Exception ex)
             {
@@ -304,4 +346,6 @@ internal sealed class ToggleForm : Form
             }
         }
     }
+
+    private sealed record FrameSnapshot(InfoFrameVideo? Override, InfoFrameVideo? Current);
 }
