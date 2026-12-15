@@ -74,8 +74,8 @@ internal sealed class ToggleForm : Form
     public ToggleForm(Display[] displays)
     {
         Text = "BT.2020 SDR - HDMI InfoFrame";
-        ClientSize = new Size(680, 340);
-        MinimumSize = new Size(620, 320);
+        ClientSize = new Size(820, 440);
+        MinimumSize = new Size(740, 400);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
 
@@ -103,8 +103,8 @@ internal sealed class ToggleForm : Form
             Text = "Enviar flag BT.2020",
             Dock = DockStyle.Fill,
             AutoSize = false,
-            Font = new Font(Font.FontFamily, 10, FontStyle.Regular),
-            Margin = new Padding(6)
+            Font = new Font(Font.FontFamily, 11, FontStyle.Regular),
+            Margin = new Padding(8)
         };
         bt2020Button.Click += (_, _) => RunForSelectedDisplay(EnableBt2020);
 
@@ -113,23 +113,23 @@ internal sealed class ToggleForm : Form
             Text = "Restaurar InfoFrame inicial",
             Dock = DockStyle.Fill,
             AutoSize = false,
-            Font = new Font(Font.FontFamily, 10, FontStyle.Regular),
-            Margin = new Padding(6)
+            Font = new Font(Font.FontFamily, 11, FontStyle.Regular),
+            Margin = new Padding(8)
         };
         normalButton.Click += (_, _) => RunForSelectedDisplay(RestoreInitialFrame);
 
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(20),
+            Padding = new Padding(28),
             ColumnCount = 2,
             RowCount = 4
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var heading = new Label
@@ -147,11 +147,11 @@ internal sealed class ToggleForm : Form
         layout.Controls.Add(bt2020Button, 0, 2);
         layout.Controls.Add(normalButton, 1, 2);
 
-        _status.Text = "Ctrl+Shift+Alt+B alterna BT.2020 y el AVI InfoFrame inicial. No modifica ColorData ni HDR.";
+        _status.Text = "Atajo: Ctrl+Shift+Alt+B alterna BT.2020 y el AVI InfoFrame inicial.\r\nNo modifica ColorData ni HDR.";
         _status.AutoSize = false;
         _status.Dock = DockStyle.Fill;
         _status.TextAlign = ContentAlignment.TopLeft;
-        _status.Margin = new Padding(6, 12, 6, 3);
+        _status.Margin = new Padding(8, 16, 8, 8);
         layout.Controls.Add(_status, 0, 3);
         layout.SetColumnSpan(_status, 2);
         Controls.Add(layout);

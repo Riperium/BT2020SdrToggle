@@ -4,7 +4,7 @@ Utilidad independiente de ColorControl para alternar el flag de colorimetría BT
 
 ## Uso
 
-1. [Descarga BT2020SdrToggle-win-x64-v1.2.0.zip](https://github.com/Riperium/BT2020SdrToggle/raw/refs/heads/main/downloads/BT2020SdrToggle-win-x64-v1.2.0.zip) y descomprímelo.
+1. [Descarga BT2020SdrToggle-win-x64-v1.2.1.zip](https://github.com/Riperium/BT2020SdrToggle/raw/refs/heads/main/downloads/BT2020SdrToggle-win-x64-v1.2.1.zip) y descomprímelo.
 2. Ejecuta `BT2020SdrToggle.exe`; la app queda en el área de notificación junto al reloj.
 3. Pulsa **Ctrl+Shift+Alt+B** para alternar el flag BT.2020 y el AVI InfoFrame inicial.
 4. Haz doble clic en el icono del tray (o clic derecho → **Abrir**) para mostrar la ventana y elegir una pantalla HDMI NVIDIA. Por defecto se elige la pantalla principal si es HDMI.
@@ -12,6 +12,7 @@ Utilidad independiente de ColorControl para alternar el flag de colorimetría BT
 
 La X oculta la ventana al tray, no cierra el programa.
 Las salidas DisplayPort no aparecen porque no usan el AVI InfoFrame HDMI.
+La interfaz está configurada para DPI Per-Monitor V2 y usa una ventana y controles más grandes en escalas altas de Windows.
 
 La pantalla y el controlador deben aceptar esta configuración. La app muestra el error de NVAPI si el controlador rechaza el cambio. Compilada para Windows x64; requiere un controlador NVIDIA compatible.
 
