@@ -2,12 +2,16 @@ using NvAPIWrapper;
 using NvAPIWrapper.Display;
 using NvAPIWrapper.Native.Display;
 using NvAPIWrapper.Native.Display.Structures;
+using Microsoft.Win32;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace BT2020SdrToggle;
 
 internal static class Program
 {
+    internal const string PendingColorimetryKey = @"Software\BT2020SdrToggle\PendingColorimetry";
+
     [STAThread]
     private static void Main()
     {
@@ -31,7 +35,8 @@ internal static class Program
                 return;
             }
 
-            Application.Run(new ToggleForm(displays));
+            var recoveryMessages = RecoverPendingColorimetry(displays);
+            Application.Run(new ToggleForm(displays, recoveryMessages));
         }
         catch (Exception ex)
         {
@@ -42,6 +47,64 @@ internal static class Program
         {
             NVIDIA.Unload();
         }
+    }
+
+    private static List<string> RecoverPendingColorimetry(Display[] displays)
+    {
+        var messages = new List<string>();
+        using var key = Registry.CurrentUser.OpenSubKey(PendingColorimetryKey, writable: true);
+        if (key == null)
+            return messages;
+
+        foreach (var displayName in key.GetValueNames())
+        {
+            var display = displays.FirstOrDefault(item =>
+                string.Equals(item.Name, displayName, StringComparison.OrdinalIgnoreCase));
+            if (display == null)
+                continue;
+
+            var rawValue = key.GetValue(displayName) as string;
+            if (!TryParsePreviousColorimetry(rawValue, out var previous))
+            {
+                key.DeleteValue(displayName, throwOnMissingValue: false);
+                messages.Add($"Se descartó un registro de restauración inválido para {display.Name}.");
+                continue;
+            }
+
+            var frame = display.DisplayDevice.HDMIVideoFrameOverrideInformation;
+            if (!frame.HasValue)
+                continue;
+
+            if (ToggleForm.IsBt2020(frame.Value))
+            {
+                display.DisplayDevice.SetHDMIVideoFrameInformation(
+                    ToggleForm.WithColorimetry(frame.Value, previous.Colorimetry, previous.ExtendedColorimetry),
+                    isOverride: true);
+                messages.Add($"Se restauró el AVI InfoFrame pendiente de {display.Name}.");
+            }
+
+            key.DeleteValue(displayName, throwOnMissingValue: false);
+        }
+
+        return messages;
+    }
+
+    private static bool TryParsePreviousColorimetry(string? value, out PreviousColorimetry previous)
+    {
+        previous = default;
+        var parts = value?.Split('.');
+        if (parts is not { Length: 2 } ||
+            !uint.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var colorimetry) ||
+            !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var extended) ||
+            colorimetry > 7 || extended > 15)
+        {
+            return false;
+        }
+
+        previous = new PreviousColorimetry(
+            (InfoFrameVideoColorimetry)colorimetry,
+            (InfoFrameVideoExtendedColorimetry)extended);
+        return true;
     }
 }
 
@@ -66,12 +129,12 @@ internal sealed class ToggleForm : Form
     private readonly ComboBox _displays = new();
     private readonly Label _status = new();
     private readonly NotifyIcon _trayIcon;
-    private readonly Dictionary<Display, FrameSnapshot> _initialFrames = new();
+    private readonly Dictionary<Display, PreviousColorimetry> _ownedColorimetry = new();
     private readonly HashSet<Display> _bt2020Active = new();
     private bool _exitRequested;
     private bool _hotkeyRegistered;
 
-    public ToggleForm(Display[] displays)
+    public ToggleForm(Display[] displays, IReadOnlyList<string> recoveryMessages)
     {
         Text = "BT.2020 SDR - HDMI InfoFrame";
         ClientSize = new Size(820, 440);
@@ -86,17 +149,6 @@ internal sealed class ToggleForm : Form
         var primaryIndex = Array.FindIndex(displays, display => display.Name == primaryDisplayName);
         _displays.SelectedIndex = primaryIndex >= 0 ? primaryIndex : 0;
         _displays.Dock = DockStyle.Fill;
-
-        foreach (var display in displays)
-        {
-            var device = display.DisplayDevice;
-            var originalOverride = device.HDMIVideoFrameOverrideInformation;
-            var originalCurrent = device.HDMIVideoFrameCurrentInformation;
-            if (!originalOverride.HasValue && !originalCurrent.HasValue)
-                throw new InvalidOperationException($"No se pudo leer el AVI InfoFrame de {display.Name}.");
-
-            _initialFrames[display] = new FrameSnapshot(originalOverride, originalCurrent);
-        }
 
         var bt2020Button = new Button
         {
@@ -147,7 +199,9 @@ internal sealed class ToggleForm : Form
         layout.Controls.Add(bt2020Button, 0, 2);
         layout.Controls.Add(normalButton, 1, 2);
 
-        _status.Text = "Atajo: Ctrl+Shift+Alt+B alterna BT.2020 y el AVI InfoFrame inicial.\r\nNo modifica ColorData ni HDR.";
+        _status.Text = recoveryMessages.Count > 0
+            ? string.Join(Environment.NewLine, recoveryMessages)
+            : "Atajo: Ctrl+Shift+Alt+B alterna BT.2020 y el AVI InfoFrame inicial.\r\nNo modifica ColorData ni HDR.";
         _status.AutoSize = false;
         _status.Dock = DockStyle.Fill;
         _status.TextAlign = ContentAlignment.TopLeft;
@@ -280,41 +334,91 @@ internal sealed class ToggleForm : Form
     private void EnableBt2020(Display display)
     {
         var device = display.DisplayDevice;
-        var frame = device.HDMIVideoFrameOverrideInformation ?? device.HDMIVideoFrameCurrentInformation;
+        var frame = device.HDMIVideoFrameOverrideInformation;
         if (!frame.HasValue)
-            throw new InvalidOperationException($"No se pudo leer el AVI InfoFrame de {display.Name}.");
+            throw new InvalidOperationException($"No se pudo leer el override AVI InfoFrame de {display.Name}.");
 
-        device.SetHDMIVideoFrameInformation(WithBt2020(frame.Value), true);
+        if (IsBt2020(frame.Value))
+        {
+            _status.Text = $"El override de {display.Name} ya está en BT.2020; no se modificó porque puede pertenecer a otra aplicación.";
+            return;
+        }
+
+        var previous = new PreviousColorimetry(
+            frame.Value.Colorimetry,
+            frame.Value.ExtendedColorimetry ?? InfoFrameVideoExtendedColorimetry.Auto);
+        SavePendingColorimetry(display.Name, previous);
+        try
+        {
+            device.SetHDMIVideoFrameInformation(
+                WithColorimetry(frame.Value, InfoFrameVideoColorimetry.UseExtendedColorimetry,
+                    Bt2020ExtendedColorimetry),
+                isOverride: true);
+        }
+        catch (Exception setException)
+        {
+            try
+            {
+                ClearPendingColorimetry(display.Name);
+            }
+            catch (Exception clearException)
+            {
+                throw new AggregateException(
+                    "Falló el cambio a BT.2020 y tampoco se pudo limpiar el registro de recuperación.",
+                    setException,
+                    clearException);
+            }
+
+            throw;
+        }
+
+        _ownedColorimetry[display] = previous;
         _bt2020Active.Add(display);
         _status.Text = $"Flag BT.2020 enviado mediante NvAPI_Disp_InfoFrameControl a {display.Name}.";
     }
 
     private void RestoreInitialFrame(Display display)
     {
-        var device = display.DisplayDevice;
-        var initial = _initialFrames[display];
-        if (initial.Override.HasValue)
+        if (!_ownedColorimetry.TryGetValue(display, out var previous))
         {
-            device.SetHDMIVideoFrameInformation(initial.Override.Value, true);
-        }
-        else
-        {
-            device.ResetHDMIVideoFrameInformation();
-            if (initial.Current.HasValue)
-                device.SetHDMIVideoFrameInformation(initial.Current.Value);
+            _status.Text = $"No hay un override BT.2020 de esta app para restaurar en {display.Name}.";
+            return;
         }
 
+        var device = display.DisplayDevice;
+        var current = device.HDMIVideoFrameOverrideInformation;
+        if (!current.HasValue)
+            throw new InvalidOperationException($"No se pudo leer el override AVI InfoFrame de {display.Name} para restaurarlo.");
+
+        if (IsBt2020(current.Value))
+        {
+            device.SetHDMIVideoFrameInformation(
+                WithColorimetry(current.Value, previous.Colorimetry, previous.ExtendedColorimetry),
+                isOverride: true);
+        }
+
+        ClearPendingColorimetry(display.Name);
+        _ownedColorimetry.Remove(display);
         _bt2020Active.Remove(display);
     }
 
-    private static InfoFrameVideo WithBt2020(InfoFrameVideo frame)
+    internal static bool IsBt2020(InfoFrameVideo frame)
+    {
+        return frame.Colorimetry == InfoFrameVideoColorimetry.UseExtendedColorimetry &&
+               frame.ExtendedColorimetry == Bt2020ExtendedColorimetry;
+    }
+
+    internal static InfoFrameVideo WithColorimetry(
+        InfoFrameVideo frame,
+        InfoFrameVideoColorimetry colorimetry,
+        InfoFrameVideoExtendedColorimetry extendedColorimetry)
     {
         return new InfoFrameVideo(
             frame.VideoIdentificationCode ?? 0xFF,
             frame.PixelRepetition,
             frame.ColorFormat,
-            InfoFrameVideoColorimetry.UseExtendedColorimetry,
-            Bt2020ExtendedColorimetry,
+            colorimetry,
+            extendedColorimetry,
             frame.RGBQuantization,
             frame.YCCQuantization,
             frame.ContentMode,
@@ -329,6 +433,20 @@ internal sealed class ToggleForm : Form
             frame.BottomBar,
             frame.LeftBar,
             frame.RightBar);
+    }
+
+    private static void SavePendingColorimetry(string displayName, PreviousColorimetry previous)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(Program.PendingColorimetryKey, writable: true)
+            ?? throw new InvalidOperationException("No se pudo crear el registro de recuperación.");
+        var value = $"{(uint)previous.Colorimetry}.{(uint)previous.ExtendedColorimetry}";
+        key.SetValue(displayName, value, RegistryValueKind.String);
+    }
+
+    private static void ClearPendingColorimetry(string displayName)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(Program.PendingColorimetryKey, writable: true);
+        key?.DeleteValue(displayName, throwOnMissingValue: false);
     }
 
     private void RestoreAll()
@@ -347,5 +465,8 @@ internal sealed class ToggleForm : Form
         }
     }
 
-    private sealed record FrameSnapshot(InfoFrameVideo? Override, InfoFrameVideo? Current);
 }
+
+internal readonly record struct PreviousColorimetry(
+    InfoFrameVideoColorimetry Colorimetry,
+    InfoFrameVideoExtendedColorimetry ExtendedColorimetry);
