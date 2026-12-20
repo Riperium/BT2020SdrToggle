@@ -1,7 +1,5 @@
 using NvAPIWrapper;
 using NvAPIWrapper.Display;
-using NvAPIWrapper.Native.Display;
-using NvAPIWrapper.Native.Display.Structures;
 using Microsoft.Win32;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -71,15 +69,13 @@ internal static class Program
                 continue;
             }
 
-            var frame = display.DisplayDevice.HDMIVideoFrameOverrideInformation;
-            if (!frame.HasValue)
-                continue;
+            var frame = NativeInfoFrameApi.GetOverride(display);
 
-            if (ToggleForm.IsBt2020(frame.Value))
+            if (ToggleForm.IsBt2020(frame))
             {
-                display.DisplayDevice.SetHDMIVideoFrameInformation(
-                    ToggleForm.WithColorimetry(frame.Value, previous.Colorimetry, previous.ExtendedColorimetry),
-                    isOverride: true);
+                NativeInfoFrameApi.SetOverride(
+                    display,
+                    ToggleForm.WithColorimetry(frame, previous.Colorimetry, previous.ExtendedColorimetry));
                 messages.Add($"Se restauró el AVI InfoFrame pendiente de {display.Name}.");
             }
 
@@ -101,9 +97,7 @@ internal static class Program
             return false;
         }
 
-        previous = new PreviousColorimetry(
-            (InfoFrameVideoColorimetry)colorimetry,
-            (InfoFrameVideoExtendedColorimetry)extended);
+        previous = new PreviousColorimetry(colorimetry, extended);
         return true;
     }
 }
@@ -116,9 +110,8 @@ internal sealed class ToggleForm : Form
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
     private const uint ModNoRepeat = 0x4000;
-    // The pinned NuGet enum omits the named BT2020 member; NVAPI's AVI code for it is 6.
-    private const InfoFrameVideoExtendedColorimetry Bt2020ExtendedColorimetry =
-        (InfoFrameVideoExtendedColorimetry)6;
+    private const uint Bt2020Colorimetry = 3;
+    private const uint Bt2020ExtendedColorimetry = 6;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
@@ -333,27 +326,23 @@ internal sealed class ToggleForm : Form
 
     private void EnableBt2020(Display display)
     {
-        var device = display.DisplayDevice;
-        var frame = device.HDMIVideoFrameOverrideInformation;
-        if (!frame.HasValue)
-            throw new InvalidOperationException($"No se pudo leer el override AVI InfoFrame de {display.Name}.");
+        var frame = NativeInfoFrameApi.GetOverride(display);
 
-        if (IsBt2020(frame.Value))
+        if (IsBt2020(frame))
         {
             _status.Text = $"El override de {display.Name} ya está en BT.2020; no se modificó porque puede pertenecer a otra aplicación.";
             return;
         }
 
         var previous = new PreviousColorimetry(
-            frame.Value.Colorimetry,
-            frame.Value.ExtendedColorimetry ?? InfoFrameVideoExtendedColorimetry.Auto);
+            (frame.VideoWord >> 16) & 0x7,
+            (frame.VideoWord >> 19) & 0xF);
         SavePendingColorimetry(display.Name, previous);
         try
         {
-            device.SetHDMIVideoFrameInformation(
-                WithColorimetry(frame.Value, InfoFrameVideoColorimetry.UseExtendedColorimetry,
-                    Bt2020ExtendedColorimetry),
-                isOverride: true);
+            NativeInfoFrameApi.SetOverride(
+                display,
+                WithColorimetry(frame, Bt2020Colorimetry, Bt2020ExtendedColorimetry));
         }
         catch (Exception setException)
         {
@@ -385,16 +374,13 @@ internal sealed class ToggleForm : Form
             return;
         }
 
-        var device = display.DisplayDevice;
-        var current = device.HDMIVideoFrameOverrideInformation;
-        if (!current.HasValue)
-            throw new InvalidOperationException($"No se pudo leer el override AVI InfoFrame de {display.Name} para restaurarlo.");
+        var current = NativeInfoFrameApi.GetOverride(display);
 
-        if (IsBt2020(current.Value))
+        if (IsBt2020(current))
         {
-            device.SetHDMIVideoFrameInformation(
-                WithColorimetry(current.Value, previous.Colorimetry, previous.ExtendedColorimetry),
-                isOverride: true);
+            NativeInfoFrameApi.SetOverride(
+                display,
+                WithColorimetry(current, previous.Colorimetry, previous.ExtendedColorimetry));
         }
 
         ClearPendingColorimetry(display.Name);
@@ -402,37 +388,23 @@ internal sealed class ToggleForm : Form
         _bt2020Active.Remove(display);
     }
 
-    internal static bool IsBt2020(InfoFrameVideo frame)
+    internal static bool IsBt2020(NativeInfoFrame frame)
     {
-        return frame.Colorimetry == InfoFrameVideoColorimetry.UseExtendedColorimetry &&
-               frame.ExtendedColorimetry == Bt2020ExtendedColorimetry;
+        return ((frame.VideoWord >> 16) & 0x7) == Bt2020Colorimetry &&
+               ((frame.VideoWord >> 19) & 0xF) == Bt2020ExtendedColorimetry;
     }
 
-    internal static InfoFrameVideo WithColorimetry(
-        InfoFrameVideo frame,
-        InfoFrameVideoColorimetry colorimetry,
-        InfoFrameVideoExtendedColorimetry extendedColorimetry)
+    internal static NativeInfoFrame WithColorimetry(
+        NativeInfoFrame frame,
+        uint colorimetry,
+        uint extendedColorimetry)
     {
-        return new InfoFrameVideo(
-            frame.VideoIdentificationCode ?? 0xFF,
-            frame.PixelRepetition,
-            frame.ColorFormat,
-            colorimetry,
-            extendedColorimetry,
-            frame.RGBQuantization,
-            frame.YCCQuantization,
-            frame.ContentMode,
-            frame.ContentType,
-            frame.ScanInfo,
-            frame.IsActiveFormatInfoPresent,
-            frame.ActiveFormatAspectRatio,
-            frame.PictureAspectRatio,
-            frame.NonUniformPictureScaling,
-            frame.BarInfo,
-            frame.TopBar,
-            frame.BottomBar,
-            frame.LeftBar,
-            frame.RightBar);
+        const uint colorimetryMask = 0x7u << 16;
+        const uint extendedColorimetryMask = 0xFu << 19;
+        frame.VideoWord = (frame.VideoWord & ~(colorimetryMask | extendedColorimetryMask)) |
+                          ((colorimetry & 0x7) << 16) |
+                          ((extendedColorimetry & 0xF) << 19);
+        return frame;
     }
 
     private static void SavePendingColorimetry(string displayName, PreviousColorimetry previous)
@@ -468,5 +440,96 @@ internal sealed class ToggleForm : Form
 }
 
 internal readonly record struct PreviousColorimetry(
-    InfoFrameVideoColorimetry Colorimetry,
-    InfoFrameVideoExtendedColorimetry ExtendedColorimetry);
+    uint Colorimetry,
+    uint ExtendedColorimetry);
+
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+internal struct NativeInfoFrame
+{
+    internal uint Version;
+    internal ushort Size;
+    internal byte Command;
+    internal byte Type;
+    internal uint VideoWord;
+    internal uint VideoWord1;
+    internal uint TopBar;
+    internal uint BottomBar;
+    internal uint LeftBar;
+    internal uint RightBar;
+}
+
+internal static class NativeInfoFrameApi
+{
+    private const uint InfoFrameControlId = 0x6067AF3F;
+    private const uint GetDisplayIdByNameId = 0xAE457190;
+    private const byte GetOverrideCommand = 4;
+    private const byte SetOverrideCommand = 5;
+    private const byte AuxiliaryVideoInformationType = 2;
+
+    [DllImport("nvapi64", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr QueryInterface(uint id);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int GetDisplayIdByNameDelegate(
+        [MarshalAs(UnmanagedType.LPStr)] string displayName,
+        out uint displayId);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int InfoFrameControlDelegate(uint displayId, ref NativeInfoFrame infoFrame);
+
+    private static readonly GetDisplayIdByNameDelegate GetDisplayIdByName =
+        GetFunction<GetDisplayIdByNameDelegate>(GetDisplayIdByNameId);
+    private static readonly InfoFrameControlDelegate InfoFrameControl =
+        GetFunction<InfoFrameControlDelegate>(InfoFrameControlId);
+
+    static NativeInfoFrameApi()
+    {
+        if (Marshal.SizeOf<NativeInfoFrame>() != 32 ||
+            Marshal.OffsetOf<NativeInfoFrame>(nameof(NativeInfoFrame.VideoWord)).ToInt32() != 8)
+        {
+            throw new InvalidOperationException("La estructura NVAPI del AVI InfoFrame no tiene el layout esperado.");
+        }
+    }
+
+    internal static NativeInfoFrame GetOverride(Display display)
+    {
+        var displayId = GetDisplayId(display);
+        var infoFrame = new NativeInfoFrame
+        {
+            Version = (uint)Marshal.SizeOf<NativeInfoFrame>() | (1u << 16),
+            Size = (ushort)Marshal.SizeOf<NativeInfoFrame>(),
+            Command = GetOverrideCommand,
+            Type = AuxiliaryVideoInformationType
+        };
+        CheckStatus(InfoFrameControl(displayId, ref infoFrame), "GetOverride");
+        return infoFrame;
+    }
+
+    internal static void SetOverride(Display display, NativeInfoFrame infoFrame)
+    {
+        var displayId = GetDisplayId(display);
+        infoFrame.Command = SetOverrideCommand;
+        CheckStatus(InfoFrameControl(displayId, ref infoFrame), "SetOverride");
+    }
+
+    private static uint GetDisplayId(Display display)
+    {
+        CheckStatus(GetDisplayIdByName(display.Name, out var displayId), "GetDisplayIdByDisplayName");
+        return displayId;
+    }
+
+    private static T GetFunction<T>(uint id) where T : Delegate
+    {
+        var address = QueryInterface(id);
+        if (address == IntPtr.Zero)
+            throw new InvalidOperationException($"NVAPI interface 0x{id:X8} is unavailable.");
+
+        return Marshal.GetDelegateForFunctionPointer<T>(address);
+    }
+
+    private static void CheckStatus(int status, string operation)
+    {
+        if (status != 0)
+            throw new InvalidOperationException($"NVAPI {operation} failed with status {status}.");
+    }
+}
